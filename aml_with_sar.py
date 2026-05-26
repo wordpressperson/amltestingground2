@@ -1,3 +1,9 @@
+# app_with_pdf_reports.py
+# FinGuard AML Streamlit app — single-file copy-paste ready
+# - Connects to AML Gateway API (alerts-centric)
+# - Generates SAR via OpenAI and persists to reports.json
+# - Exposes Reports page with PDF download for each saved report
+
 import streamlit as st
 import requests
 import pandas as pd
@@ -5,7 +11,19 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+import os
+from uuid import uuid4
+import io
+import textwrap
+
+# Try to import reportlab for PDF generation; fallback handled below
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    REPORTLAB_AVAILABLE = True
+except Exception:
+    REPORTLAB_AVAILABLE = False
 
 # ------------------- CUSTOM CSS (unchanged) -------------------
 st.markdown("""
@@ -38,6 +56,106 @@ st.set_page_config(page_title="FinGuard AML", layout="wide", page_icon="🛡️"
 # ------------------- SIDEBAR -------------------
 st.sidebar.image("https://via.placeholder.com/220x60/1e2937/f5a623?text=FinGuard+AML", width=220)
 page = st.sidebar.radio("Navigation", ["Dashboard", "Customers", "Transactions", "Alerts", "Screening", "Reports"])
+
+# ------------------- REPORTS PERSISTENCE HELPERS -------------------
+REPORTS_FILE = "reports.json"
+
+def load_reports():
+    if os.path.exists(REPORTS_FILE):
+        try:
+            return pd.read_json(REPORTS_FILE)
+        except Exception:
+            try:
+                with open(REPORTS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return pd.DataFrame(data)
+            except Exception:
+                return pd.DataFrame()
+    return pd.DataFrame()
+
+def save_report_to_file(report_record: dict):
+    """
+    Append a single report record (dict) to reports.json.
+    """
+    df = load_reports()
+    try:
+        df = pd.concat([df, pd.DataFrame([report_record])], ignore_index=True)
+        df.to_json(REPORTS_FILE, orient="records", date_format="iso", force_ascii=False)
+        return True
+    except Exception:
+        # fallback: write list manually
+        try:
+            existing = []
+            if os.path.exists(REPORTS_FILE):
+                with open(REPORTS_FILE, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+            existing.append(report_record)
+            with open(REPORTS_FILE, "w", encoding="utf-8") as f:
+                json.dump(existing, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
+
+def create_pdf_bytes(report_record: dict) -> bytes:
+    """
+    Create a PDF bytes object from report_record using reportlab if available.
+    If reportlab is not available, create a simple PDF-like bytes fallback by writing text into a PDF page using reportlab if possible.
+    """
+    title = report_record.get("Title", report_record.get("Report Name", "Report"))
+    generated = report_record.get("Generated Date", "")
+    status = report_record.get("Status", "")
+    content = report_record.get("Content", "")
+
+    if REPORTLAB_AVAILABLE:
+        buffer = io.BytesIO()
+        c = canvas.Canvas(buffer, pagesize=letter)
+        width, height = letter
+        margin = 40
+        y = height - margin
+
+        # Title
+        c.setFont("Helvetica-Bold", 14)
+        c.drawString(margin, y, title)
+        y -= 20
+
+        # Meta
+        c.setFont("Helvetica", 9)
+        c.drawString(margin, y, f"Generated: {generated}    Status: {status}")
+        y -= 18
+
+        # Horizontal rule
+        c.line(margin, y, width - margin, y)
+        y -= 12
+
+        # Content: wrap and paginate
+        c.setFont("Helvetica", 10)
+        max_width = width - 2 * margin
+        lines = []
+        for paragraph in str(content).splitlines():
+            wrapped = textwrap.wrap(paragraph, width=100)
+            if not wrapped:
+                lines.append("")
+            else:
+                lines.extend(wrapped)
+
+        for line in lines:
+            if y < margin + 40:
+                c.showPage()
+                y = height - margin
+                c.setFont("Helvetica", 10)
+            c.drawString(margin, y, line)
+            y -= 12
+
+        c.showPage()
+        c.save()
+        buffer.seek(0)
+        return buffer.read()
+    else:
+        # Minimal fallback: create a very simple PDF-like bytes by writing plain text and returning as bytes.
+        # This will not be a valid PDF if reportlab is missing, but we attempt a plain text file with .pdf extension.
+        # Recommend installing reportlab in the environment for proper PDFs.
+        txt = f"{title}\nGenerated: {generated}    Status: {status}\n\n{content}"
+        return txt.encode("utf-8")
 
 # ------------------- DATA LOADING (API only) -------------------
 @st.cache_data(ttl=60)
@@ -78,6 +196,7 @@ def enrich_alerts_with_transactions(alerts_df):
     details = {}
 
     # Use ThreadPoolExecutor to speed up I/O-bound calls
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     with ThreadPoolExecutor(max_workers=10) as executor:
         future_to_id = {executor.submit(fetch_transaction_detail, tid): tid for tid in txn_ids}
         for future in as_completed(future_to_id):
@@ -212,7 +331,6 @@ if page == "Dashboard":
 
     with tab2:
         st.subheader("Ongoing Investigation")
-        # Show alerts with status that suggests investigation (e.g., "open", "investigating")
         if not alerts_df.empty and "status" in alerts_df.columns:
             investigating = alerts_df[alerts_df["status"].isin(["open", "investigating"])]
             if not investigating.empty:
@@ -253,7 +371,6 @@ if page == "Dashboard":
 elif page == "Customers":
     st.subheader("Customer Directory")
     if not alerts_df.empty:
-        # Show distinct customers seen in alerts
         cust_info = alerts_df[["customer_id"]].drop_duplicates()
         st.dataframe(cust_info, use_container_width=True, height=700)
     else:
@@ -298,8 +415,27 @@ Alert Type: Multiple rapid high-value transfers"""
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.7
                 )
+                sar_text = response.choices[0].message.content.strip()
                 st.success("SAR Generated!")
-                st.markdown(response.choices[0].message.content)
+                st.markdown(sar_text)
+
+                # Build a report record and persist it locally
+                report_id = f"SAR-{datetime.utcnow().strftime('%Y%m%d')}-{str(uuid4())[:8]}"
+                report_record = {
+                    "Report Name": report_id,
+                    "Title": f"SAR for {customer}",
+                    "Type": "SAR",
+                    "Generated Date": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "Status": "Draft",
+                    "Content": sar_text
+                }
+                saved = save_report_to_file(report_record)
+                if saved:
+                    st.success("Saved SAR to reports.json and added to Reports list.")
+                    # Rerun so Reports page shows new entry
+                    st.experimental_rerun()
+                else:
+                    st.error("Failed to save SAR to local reports file.")
             except Exception as e:
                 st.error(f"OpenAI error: {e}")
 
@@ -310,11 +446,25 @@ elif page == "Screening":
 
 elif page == "Reports":
     st.subheader("Generated Reports")
-    reports = pd.DataFrame([
-        {"Report Name": "SAR-2026-04-001", "Type": "SAR", "Generated Date": "2026-04-23", "Status": "Draft"},
-        {"Report Name": "CTR-Q2-2026", "Type": "CTR", "Generated Date": "2026-04-20", "Status": "Submitted"},
-    ])
-    st.dataframe(reports, use_container_width=True)
+    reports_df = load_reports()
+    if reports_df.empty:
+        st.info("No generated reports found. Generate a SAR from the Alerts page to create one.")
+    else:
+        # show table without the full content column by default
+        display_df = reports_df.drop(columns=["Content"], errors="ignore")
+        st.dataframe(display_df, use_container_width=True, height=300)
+
+        # allow selecting a report to view full content
+        selected = st.selectbox("Select report to view", options=reports_df.index, format_func=lambda i: reports_df.loc[i, "Report Name"])
+        if selected is not None:
+            r = reports_df.loc[selected].to_dict()
+            st.markdown(f"**{r.get('Title','')}**  \n*{r.get('Generated Date','')} — {r.get('Status','')}*")
+            st.write(r.get("Content","(no content)"))
+
+            # create PDF bytes and provide download button with .pdf extension
+            pdf_bytes = create_pdf_bytes(r)
+            filename = f"{r.get('Report Name','report')}.pdf"
+            st.download_button("Download report as .pdf", data=pdf_bytes, file_name=filename, mime="application/pdf")
 
 # ------------------- FOOTER -------------------
 st.caption(f"Last updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Connected to {BASE_URL} | Live Alerts: {TOTAL_ALERTS}")
