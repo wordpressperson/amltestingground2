@@ -433,7 +433,7 @@ Alert Type: Multiple rapid high-value transfers"""
                 if saved:
                     st.success("Saved SAR to reports.json and added to Reports list.")
                     # Rerun so Reports page shows new entry
-                    st.experimental_rerun()
+                    st.rerun()
                 else:
                     st.error("Failed to save SAR to local reports file.")
             except Exception as e:
